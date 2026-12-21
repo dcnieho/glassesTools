@@ -31,8 +31,6 @@ class GUI:
         self._offset_xy : list[float] = [0., 0.]
         self._dragging  : list[bool] = [False, False]
         self._temp_off  = np.zeros((3,))
-        self._should_rescale = True
-        self._window_dpi_scale: float|None = None
         self._running    : bool = False
         self._show_window: bool = False
         self._new_window_title: str = None
@@ -95,6 +93,7 @@ class GUI:
 
         params = hello_imgui.RunnerParams()
         params.app_window_params.restore_previous_geometry = False
+        params.app_window_params.window_geometry.follow_monitor_scale = True
         params.ini_disable = True
         params.app_window_params.hidden = True
         params.fps_idling.fps_idle = 0
@@ -105,24 +104,10 @@ class GUI:
         params.callbacks.default_icon_font = hello_imgui.DefaultIconFont.font_awesome6
         params.callbacks.show_gui  = self._gui_func
         params.callbacks.post_init = post_init
-        params.callbacks.pre_new_frame = self._refit_window_on_dpi_change
 
         addons = immapp.AddOnsParams()
         addons.with_implot = True
         immapp.run(params, addons)
-
-    def _refit_window_on_dpi_change(self):
-        win = glfw_utils.glfw_window_hello_imgui()
-        dpi_scale, _ = glfw.get_window_content_scale(win)
-        if dpi_scale <= 0:
-            return
-        if self._window_dpi_scale is None:
-            self._window_dpi_scale = dpi_scale
-            return
-        if dpi_scale != self._window_dpi_scale:
-            self._window_dpi_scale = dpi_scale
-            # refit the window to the monitor it is now on
-            self._should_init = True
 
     def get_state(self):
         return (self._user_closed_window, self.is_done)

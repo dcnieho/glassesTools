@@ -43,7 +43,7 @@ dependencies = [
 "Source Code" = "https://github.com/dcnieho/glassesTools"
 
 [project.optional-dependencies]
-GUI = ["imgui_bundle[opengl,glfw]==1.93.0"]
+GUI = ["imgui_bundle[opengl,glfw]==1.93.101"]
 
 [dependency-groups]
 dev = ["bump-my-version"]

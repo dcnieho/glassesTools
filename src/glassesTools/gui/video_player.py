@@ -116,7 +116,6 @@ class GUI:
     def __init__(self, use_thread=True):
         self._running = False
         self._should_exit = False
-        self._main_window_dpi_scale: float|None = None
         self._use_thread = use_thread # NB: on MacOSX the GUI needs to be on the main thread, see https://github.com/pthom/hello_imgui/issues/33
         self._thread: threading.Thread = None
         self._not_shown_yet: dict[int, bool] = {}
@@ -549,6 +548,7 @@ class GUI:
         params.ini_disable = True
         params.app_window_params.window_title = self._windows[GUI.main_window_id]
         params.app_window_params.hidden = True
+        params.app_window_params.window_geometry.follow_monitor_scale = True
         params.fps_idling.fps_idle = 0
         params.callbacks.setup_imgui_config = _setup_imgui_config
         params.callbacks.load_additional_fonts = _load_fonts
@@ -556,7 +556,6 @@ class GUI:
         params.callbacks.show_gui  = self._gui_func
         params.callbacks.post_init = post_init
         params.callbacks.setup_imgui_style = setup_style
-        params.callbacks.pre_new_frame = self._scale_main_window_on_dpi_change
 
         # multiple window support
         params.imgui_window_params.config_windows_move_from_title_bar_only = True
@@ -566,23 +565,6 @@ class GUI:
         self._running = False
         if self._detach_requested and self._on_detach_callback is not None:
             self._on_detach_callback()
-
-    def _scale_main_window_on_dpi_change(self):
-        win = glfw_utils.glfw_window_hello_imgui()
-        dpi_scale, _ = glfw.get_window_content_scale(win)
-        if dpi_scale <= 0:
-            return
-        if self._main_window_dpi_scale is None:
-            self._main_window_dpi_scale = dpi_scale
-            return
-        if dpi_scale == self._main_window_dpi_scale:
-            return
-
-        width, height = glfw.get_window_size(win)
-        if width > 0 and height > 0:
-            scale = dpi_scale / self._main_window_dpi_scale
-            glfw.set_window_size(win, round(width * scale), round(height * scale))
-            self._main_window_dpi_scale = dpi_scale
 
     def _gui_func(self):
         # check if we should exit
