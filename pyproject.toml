@@ -1,6 +1,56 @@
 [build-system]
-requires = [
-    "setuptools>=42",
-    "wheel"
-]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
+
+[project]
+name = "glassesTools"
+version = "2.0.1"
+description = "Tools for processing wearable eye tracker recordings."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Diederick Niehorster", email = "diederick_c.niehorster@humlab.lu.se" },
+]
+classifiers = [
+    "Programming Language :: Python :: 3.11",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+]
+dependencies = [
+    "numpy",
+    "scipy",
+    "pandas",
+    "polars[pandas]",
+    "msgpack",
+    "opencv-python-headless==5.0.0.93",
+    "ffpyplayer",
+    "ffmpeg-binaries>=1.1.0",
+    "natsort",
+    "matplotlib",
+    "aiopath",
+    "pathvalidate",
+    "I2MC>=2.2.7",
+    "pebble",
+    "pycolmap>=4",
+    "orjson",
+    "av",
+    "ETDQualitizer>=1.2.0",
+]
+
+[project.urls]
+"Source Code" = "https://github.com/dcnieho/glassesTools"
+
+[project.optional-dependencies]
+GUI = ["imgui_bundle[opengl,glfw]==1.93.0"]
+
+[dependency-groups]
+dev = ["bump-my-version"]
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
