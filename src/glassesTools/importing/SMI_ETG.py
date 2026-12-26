@@ -11,19 +11,24 @@ The output directory will contain:
                        camera coordinate system
 """
 
-import shutil
 import pathlib
 import cv2
 import pandas as pd
 import numpy as np
 import math
 import configparser
-from io import StringIO
+import datetime
+import warnings
+import wave
+from fractions import Fraction
+from typing import Any
+import av
+import idf_exporter
 from scipy.spatial.transform import Rotation
 
 from ..recording import Recording
 from ..eyetracker import EyeTracker
-from .. import naming, video_utils
+from .. import naming, process_pool, timestamps, video_utils
 
 
 def preprocessData(output_dir: str|pathlib.Path, source_dir: str|pathlib.Path=None, rec_info: Recording=None, copy_scene_video = True, source_dir_as_relative_path = False) -> Recording:
@@ -31,20 +36,20 @@ def preprocessData(output_dir: str|pathlib.Path, source_dir: str|pathlib.Path=No
     """
     Run all preprocessing steps on SMI data and store in output_dir
     """
-    # NB: copy_scene_video input argument might be ignored. If ffmpeg is present, it will be used to transcode the scene camera video
+    # NB: copy_scene_video input argument is ignored, the scene video as recorded by SMI cannot be used directly (see copySceneVideo())
     output_dir, source_dir, rec_info, _ = check_folders(output_dir, source_dir, rec_info, EyeTracker.SMI_ETG)
     print(f'processing: {source_dir.name} -> {output_dir}')
 
 
-    ### check and copy needed files to the output directory
-    print('  Check and copy raw data...')
+    ### check needed files are present
+    print('  Check raw data...')
     if rec_info is not None:
-        if not checkRecording(source_dir, rec_info, use_return=True):
-            raise ValueError(f"A recording with the name \"{rec_info.name}\" was not found in the folder {source_dir}. Check that the name is correct and make sure that you export the scene video and gaze data using BeGaze as described in the glassesValidator manual.")
+        if not checkRecording(source_dir, rec_info):
+            raise ValueError(f"A recording with the name \"{rec_info.name}\" was not found in the folder {source_dir}, or it is incomplete. The following files are needed: {', '.join(_getFileNames(rec_info))}.")
     else:
         recInfos = getRecordingInfo(source_dir)
         if recInfos is None:
-            raise RuntimeError(f"The folder {source_dir} does not contain SMI ETG recordings prepared for glassesValidator. If this is an SMI recording folder, you may not have run the required gaze data and scene video exports yet. See the glassesValidator manual for which exports you should perform with BeGaze first as well as the file naming scheme.")
+            raise RuntimeError(f"The folder {source_dir} does not contain SMI ETG recordings.")
         rec_info = recInfos[0]  # take first, arbitrarily. If anything else wanted, user should call this function with a correct rec_info themselves
 
     # make output dirs
@@ -52,19 +57,24 @@ def preprocessData(output_dir: str|pathlib.Path, source_dir: str|pathlib.Path=No
         output_dir.mkdir()
 
 
-    ### copy the raw data to the output directory
-    checkRecording(source_dir, rec_info)
-    copySMIRecordings(source_dir, output_dir, rec_info, copy_scene_video)
-
     #### prep the data
     print('  Getting camera calibration...')
-    sceneVideoDimensions = getCameraFromFile(source_dir, output_dir)
+    getCameraFromFile(source_dir, output_dir)
     print('  Prepping gaze data...')
-    gazeDf, frameTimestamps = formatGazeData(source_dir, rec_info, sceneVideoDimensions)
+    recording, sync = readGazeData(source_dir, rec_info)
+    print('  Prepping scene video...')
+    first_frame, frameTimestamps = copySceneVideo(source_dir, output_dir, rec_info, sync)
+    gazeDf = formatGazeData(recording, sync, first_frame, len(frameTimestamps))
 
     _store_data(output_dir, gazeDf, frameTimestamps, rec_info, source_dir_as_relative_path=source_dir_as_relative_path)
 
     return rec_info
+
+
+def _getFileNames(recInfo: Recording) -> list[str]:
+    # gaze data, scene video, and timestamps of the frames in the scene video
+    return [f'{recInfo.name}-recording{ext}' for ext in ('.idf', '.avi', '.avi.rmf')]
+
 
 def getRecordingInfo(inputDir: str|pathlib.Path) -> list[Recording]:
     # returns None if directory does not any recordings
@@ -78,63 +88,34 @@ def getRecordingInfo(inputDir: str|pathlib.Path) -> list[Recording]:
     camInfo = readSMICamInfoFile(inputDir)
     serial = camInfo.get("MiiSimulation",'DeviceSerialNumber')
 
-    # get recordings. We expect the user to rename their exports to have the same format
-    # as the other files in a project directory. So e.g., data exported from 001-2-recording.idf
-    # for the corresponding 001-2-recording.avi, should be named 001-2-recording.txt. The
-    # exported video should be called 001-2-export.avi
+    # get recordings
     recInfos = []
-    for r in inputDir.glob('*-export.avi'):
-        recInfos.append(Recording(source_directory=inputDir, eye_tracker=EyeTracker.SMI_ETG))
-        recInfos[-1].participant = inputDir.name
-        recInfos[-1].name = str(r.name)[:-len('-export.avi')]
-        recInfos[-1].glasses_serial = serial
+    for r in sorted(inputDir.glob('*-recording.idf')):
+        recInfo = Recording(source_directory=inputDir, eye_tracker=EyeTracker.SMI_ETG)
+        recInfo.participant = inputDir.name
+        recInfo.name = r.name[:-len('-recording.idf')]
+        recInfo.glasses_serial = serial
+        if not checkRecording(inputDir, recInfo):
+            continue
+
+        # get further info from the file with frame timestamps
+        scene = idf_exporter.read_rmf(inputDir / f'{recInfo.name}-recording.avi.rmf')
+        if len(scene['GrabTimestampNanosec'])<2:
+            continue    # empty recording
+        recInfo.duration = float(scene['GrabTimestampNanosec'][-1]-scene['GrabTimestampNanosec'][0])/1e6   # in ns, convert to ms
+        if 'Recording Start Date' in scene['header']:
+            recInfo.start_time = timestamps.Timestamp(int(datetime.datetime.strptime(scene['header']['Recording Start Date'], '%Y-%m-%d-%H-%M-%S').timestamp()))
+        recInfos.append(recInfo)
 
     # should return None if no valid recordings found
     return recInfos if recInfos else None
 
 
-def checkRecording(inputDir: str|pathlib.Path, recInfo: str|pathlib.Path, use_return = False):
+def checkRecording(inputDir: str|pathlib.Path, recInfo: Recording) -> bool:
     """
-    This checks that the folder is properly prepared
-    (i.e. the required BeGaze exports were run)
+    This checks that all files needed for the recording are there
     """
-    # check we have an exported gaze data file
-    file = recInfo.name + '-export.avi'
-    if not (inputDir / file).is_file():
-        if use_return:
-            return False
-        else:
-            raise RuntimeError(f'{file} file not found in {inputDir}. Make sure you export the scene video using BeGaze as described in the glassesValidator manual.')
-
-    # check we have an exported scene video
-    file = recInfo.name + '-recording.txt'
-    if not (inputDir / file).is_file():
-        if use_return:
-            return False
-        else:
-            raise RuntimeError(f'{file} file not found in {inputDir}. Make sure you export the gaze data using BeGaze as described in the glassesValidator manual.')
-
-    return True
-
-
-def copySMIRecordings(inputDir: pathlib.Path, outputDir: pathlib.Path, recInfo: Recording, copy_scene_video: bool):
-    """
-    Copy the relevant files from the specified input dir to the specified output dirs
-    """
-
-    # Copy relevant files to new directory
-    srcFile = inputDir / f'{recInfo.name}-export.avi'
-
-    if copy_scene_video:
-        destFile = outputDir / f'{naming.scene_camera_video_fname_stem}.avi'
-        shutil.copy2(srcFile, destFile)
-    else:
-        destFile = None
-
-    if destFile:
-        recInfo.scene_video_file = destFile.name
-    else:
-        recInfo.scene_video_file =  srcFile.name
+    return all((pathlib.Path(inputDir) / f).is_file() for f in _getFileNames(recInfo))
 
 
 def readSMICamInfoFile(inputDir: str|pathlib.Path):
@@ -195,110 +176,165 @@ def getCameraFromFile(inputDir: str|pathlib.Path, outputDir: str|pathlib.Path):
     return camera['resolution']
 
 
-def formatGazeData(inputDir: str|pathlib.Path, recInfo: Recording, sceneVideoDimensions: list[int]):
+def readGazeData(inputDir: pathlib.Path, recInfo: Recording) -> tuple[dict[str,Any], dict[str,Any]]:
     """
-    load gazedata file
-    format to get the gaze coordinates w.r.t. world camera, and timestamps for
-    every frame of video
+    Read gaze data, and determine where in the scene video each gaze sample is
+    """
+    idf_file, _, rmf_file = [inputDir / f for f in _getFileNames(recInfo)]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        recording = idf_exporter.read_idf(idf_file)
+        sync      = idf_exporter.sync_to_video(recording, idf_exporter.read_rmf(rmf_file))
+    # issue again as warnings that are shown to the user
+    for w in caught:
+        warnings.warn(f'Recording {recInfo.name}: {w.message}', process_pool.ProcessingWarning)
+    return recording, sync
+
+
+def copySceneVideo(inputDir: pathlib.Path, outputDir: pathlib.Path, recInfo: Recording, sync: dict[str,Any]) -> tuple[int, pd.DataFrame]:
+    """
+    Copy scene video to an mp4 file, and add the sound (which SMI stores in a separate file).
+
+    Most SMI scene videos do not start with a key frame. OpenCV (and other software using ffmpeg) silently skips the
+    first frames of such videos, so that all frame numbers are wrong and seeking ends up at the wrong frame. So leave
+    out the frames before the first key frame, which cannot be decoded anyway. The rest of the video is copied as is,
+    without transcoding, so quality and timestamps of the frames are unchanged. NB: the first frame of the output video
+    thus usually does not have timestamp 0.
+
+    Returns:
+        - number of the output video's first frame in the recorded video
+        - dataframe with frame timestamps
+    """
+    inFile  = inputDir / f'{recInfo.name}-recording.avi'
+    outFile = outputDir / f'{naming.scene_camera_video_fname_stem}.mp4'
+
+    audio = getAudio(inputDir, recInfo, sync)
+    pts   = []  # in ms
+    with av.open(inFile, 'r') as inp, av.open(outFile, 'w', format='mp4') as out:
+        in_stream  = inp.streams.video[0]
+        out_stream = out.add_stream_from_template(in_stream)
+        if audio is not None:
+            sound, sample_rate = audio
+            audio_stream = out.add_stream('aac', rate=sample_rate, layout='mono')
+            audio_pos    = 0
+
+        for packet in inp.demux(in_stream):
+            if packet.pts is None or (not pts and not packet.is_keyframe):
+                continue
+            pts.append(float(packet.pts*packet.time_base*1000))
+            packet.stream = out_stream
+            out.mux(packet)
+
+            # add the sound up to this frame
+            if audio is not None:
+                audio_end = min(int(pts[-1]/1000*sample_rate), len(sound))
+                if audio_end-audio_pos>=sample_rate:
+                    _addAudio(out, audio_stream, sound, sample_rate, audio_pos, audio_end)
+                    audio_pos = audio_end
+
+        if not pts:
+            raise RuntimeError(f'The scene video {inFile} contains no key frames, cannot be used')
+        if audio is not None:
+            _addAudio(out, audio_stream, sound, sample_rate, audio_pos, len(sound))
+            out.mux(audio_stream.encode(None))
+    recInfo.scene_video_file = outFile.name
+
+    # check timestamps are unchanged
+    frameTimestamps = video_utils.get_frame_timestamps_from_video(outFile)
+    if len(frameTimestamps)!=len(pts) or not np.allclose(frameTimestamps['timestamp'], pts, rtol=0, atol=.01):
+        raise RuntimeError(f'Timestamps of the frames in the scene video changed when copying {inFile} to {outFile}, contact developer')
+
+    # check that frames in the video are those for which we have timestamps
+    first_frame = round(pts[0]/1000*sync['frameRate'])
+    n_frame     = first_frame+len(pts)
+    if n_frame!=len(sync['frameClock']):
+        warnings.warn(f"Recording {recInfo.name}: the scene video has {n_frame} frames, but there are timestamps for {len(sync['frameClock'])} frames. Synchronization between gaze and scene video may be incorrect.", process_pool.ProcessingWarning)
+    return first_frame, frameTimestamps
+
+
+def _addAudio(container: av.container.OutputContainer, stream: av.AudioStream, sound: np.ndarray, sample_rate: int, start: int, end: int):
+    if end<=start:
+        return
+    frame = av.AudioFrame.from_ndarray(sound[None,start:end], format='s16', layout='mono')
+    frame.sample_rate = sample_rate
+    frame.time_base   = Fraction(1, sample_rate)
+    frame.pts         = start
+    container.mux(stream.encode(frame))
+
+
+def getAudio(inputDir: pathlib.Path, recInfo: Recording, sync: dict[str,Any]) -> tuple[np.ndarray, int]|None:
+    """
+    Get sound that goes with the scene video, such that the first sample is at time 0 of the video
+
+    Returns None if there is no sound, else the sound and its sample rate
+    """
+    wavFile = inputDir / f'{recInfo.name}-recording.wav'
+    rmfFile = inputDir / f'{recInfo.name}-recording.wav.rmf'
+    if not wavFile.is_file() or not rmfFile.is_file():
+        return None
+    with wave.open(str(wavFile), 'rb') as f:
+        sample_rate = f.getframerate()
+        n_channel   = f.getnchannels()
+        if f.getsampwidth()!=2 or f.getnframes()==0:
+            return None
+        sound = np.frombuffer(f.readframes(f.getnframes()), '<i2').reshape(-1,n_channel).mean(axis=1)
+    chunks = idf_exporter.read_rmf(rmfFile)
+    if len(chunks['GrabTimestampNanosec'])==0:
+        return None
+
+    # chunks of sound are timestamped when they arrived, so at their end. This is on the same clock as the gaze samples
+    chunk_end = np.cumsum(chunks['WaveChunkByteSize'])/(2*n_channel)/sample_rate*1000
+    start     = np.median(chunks['GrabTimestampNanosec']/1e6 - chunk_end)
+    # get which part of the sound goes with each moment in the video. NB: not simply an offset, as SMI's scene video
+    # plays slightly too fast
+    n_frame   = len(sync['frameClock'])
+    t         = np.arange(int(n_frame/sync['frameRate']*sample_rate))/sample_rate
+    t         = np.interp(t*sync['frameRate'], np.arange(n_frame), sync['frameClock']) - sync['latency']
+    sound     = np.interp((t-start)/1000*sample_rate, np.arange(len(sound)), sound, left=0, right=0)
+    return np.round(sound).astype(np.int16), sample_rate
+
+
+def formatGazeData(recording: dict[str,Any], sync: dict[str,Any], first_frame: int, n_frame: int) -> pd.DataFrame:
+    """
+    format gaze data to get the gaze coordinates w.r.t. world camera
+
+    first_frame: number of the scene video's first frame in the video as recorded by SMI
+    n_frame:     number of frames in the scene video
 
     Returns:
         - formatted dataframe with cols for timestamp, frame_idx, and gaze data
-        - np array of frame timestamps
     """
+    samples = recording['samples']
 
-    # convert the text file to pandas dataframe
-    file = recInfo.name + '-recording.txt'
-    df = gazedata2df(inputDir / file, sceneVideoDimensions)
+    # NB: SMI's software links gaze samples to scene video frames based on when frames arrived at the computer, which is
+    # irregular. This is why there are sometimes one, and sometimes five samples for a frame in exports from BeGaze.
+    # idf_exporter's sync_to_video() has removed this jitter. The timestamps used here are such that samples have the
+    # frame with the nearest timestamp as their frame. What remains is a possible constant offset due to SMI's assumption
+    # about the delay of the scene camera. If that matters, use gazeMapper's VOR sync.
+    frame_idx = np.where(sync['frame']>=0, sync['frame']-first_frame, -1)
+    frame_idx[(frame_idx<0) | (frame_idx>=n_frame)] = -1    # not in the video
+    df = pd.DataFrame({'timestamp': sync['framePos']/sync['frameRate']*1000,   # s -> ms
+                       'frame_idx': frame_idx})
 
-    # read video file, create array of frame timestamps
-    frameTimestamps = video_utils.get_frame_timestamps_from_video(recInfo.get_scene_video_path())
+    for eye in ('L','R'):
+        if eye not in samples:
+            continue
+        e = eye.lower()
+        for field,name in (('eyePos',f'gaze_ori_{e}'), ('pupRadius',f'pup_diam_{e}'), ('gazeVec',f'gaze_dir_{e}')):
+            if field not in samples[eye]:
+                continue
+            if field=='pupRadius':
+                df[name] = 2*samples[eye][field]
+            else:
+                df[[f'{name}_{ax}' for ax in 'xyz']] = samples[eye][field]
+    df[['gaze_pos_vid_x','gaze_pos_vid_y']] = samples['B']['gaze']
+    for eye in ('L','R'):
+        if eye not in samples:
+            continue
+        e = eye.lower()
+        if 'pupDiam' in samples[eye]:
+            df[[f'pup_diam_{e}_px_x',f'pup_diam_{e}_px_y']] = samples[eye]['pupDiam']
+        if 'gaze' in samples[eye]:
+            df[[f'gaze_pos_vid_{e}_x',f'gaze_pos_vid_{e}_y']] = samples[eye]['gaze']
 
-    # SMI frame counter seems to be of the format HH:MM:SS:FR, where HH:MM:SS is a normal
-    # hour, minute, second timecode, and FR is a frame number for within that second. The
-    # frame number is zero-based, and runs ranges from 0 to FS-1 where FS is the frame
-    # rate of the camera (e.g. 24 Hz). Convert their frame counter to a normal counter
-    df_fr = pd.DataFrame(df['Frame'].apply(lambda x: [int(y) for y in x.split(':')]).to_list(),columns=['hour','minute','second','frame'])
-    frameRate = df_fr.frame.max()+1
-    df.insert(0,'frame_idx',(((df_fr.hour*60 + df_fr.minute)*60 + df_fr.second)*frameRate + df_fr.frame).to_numpy())
-    # NB: seems we can get frame numbers in the data which are beyond the length of the video. so be it
-    df=df.drop(columns=['Frame'])
-    # NB: it seems the SMI export doesn't strictly follow their own timecode, but uses the first
-    # gaze data point for the first frame of the video, which is then also timestamped with the timecode
-    # of that first frame. Subtracting min so that the frame_idx starts at 0 for the data also empirically
-    # seems to line up with the SMI export (most of the time, sadly seems to vary a little between videos)
-    df.frame_idx = df.frame_idx-df.frame_idx.min()
-
-    # return the gaze data df and frame time stamps array
-    return df, frameTimestamps
-
-
-def gazedata2df(textFile,sceneVideoDimensions):
-    """
-    convert the gazedata file to a pandas dataframe
-    """
-
-    with open(textFile, 'r') as file:
-        textData = file.read()
-
-    df = pd.read_table(StringIO(textData),comment='#',index_col=False)
-
-    # prepare data frame
-    # remove unneeded columns
-    df=df.drop(columns=['Type', 'Trial', 'Aux1'],errors='ignore') # drop these columns if they exist
-    # if we have monocular point of regard data, check if its not identical to binocular
-    if 'L POR X [px]' in df.columns:
-        xEqual = np.all( np.logical_or(df['L POR X [px]'] == df['B POR X [px]'], np.isnan(df['L POR X [px]']) ))
-        yEqual = np.all( np.logical_or(df['L POR Y [px]'] == df['B POR Y [px]'], np.isnan(df['L POR Y [px]']) ))
-        if xEqual and yEqual:
-            df=df.drop(columns=['L POR X [px]', 'L POR Y [px]'])
-    if 'R POR X [px]' in df.columns:
-        xEqual = np.all( np.logical_or(df['R POR X [px]'] == df['B POR X [px]'], np.isnan(df['R POR X [px]']) ))
-        yEqual = np.all( np.logical_or(df['R POR Y [px]'] == df['B POR Y [px]'], np.isnan(df['R POR Y [px]']) ))
-        if xEqual and yEqual:
-            df=df.drop(columns=['R POR X [px]', 'R POR Y [px]'])
-
-    # rename and reorder columns
-    lookup = {'Time': 'timestamp',
-               'L EPOS X':'gaze_ori_l_x',
-               'L EPOS Y':'gaze_ori_l_y',
-               'L EPOS Z':'gaze_ori_l_z',
-               'L Pupil Diameter [mm]':'pup_diam_l',
-               'L GVEC X':'gaze_dir_l_x',
-               'L GVEC Y':'gaze_dir_l_y',
-               'L GVEC Z':'gaze_dir_l_z',
-               'R EPOS X':'gaze_ori_r_x',
-               'R EPOS Y':'gaze_ori_r_y',
-               'R EPOS Z':'gaze_ori_r_z',
-               'R Pupil Diameter [mm]':'pup_diam_r',
-               'R GVEC X':'gaze_dir_r_x',
-               'R GVEC Y':'gaze_dir_r_y',
-               'R GVEC Z':'gaze_dir_r_z',
-               'B POR X [px]':'gaze_pos_vid_x',
-               'B POR Y [px]':'gaze_pos_vid_y',
-               'L Dia X [px]':'pup_diam_l_px_x',
-               'L Dia Y [px]':'pup_diam_l_px_y',
-               'R Dia X [px]':'pup_diam_r_px_x',
-               'R Dia Y [px]':'pup_diam_r_px_y'}
-    df=df.rename(columns=lookup)
-    # reorder
-    idx = [lookup[k] for k in lookup if lookup[k] in df.columns]
-    idx.extend([x for x in df.columns if x not in idx])   # append columns not in lookup
-    df = df[idx]
-
-    # convert timestamps from us to ms and set as index
-    df = df.astype({'timestamp': 'float'})
-    df['timestamp'] /= 1000.0
-    # NB: SMI gaze timestamps are arbitrary, and not expressed in scene video time. I have experimented
-    # with various methods for aligning them, but this does not appear to be possible. Either the scene
-    # video or the gaze timestamps are fake. As example, I have a recording with a 24 Hz scene camera and
-    # a 60 Hz eye movement signal. Timestamps of both the video and the eye movement are nicely very
-    # close to 24 Hz and 60 Hz, yet SMI's frame column (see comments in formatGazeData above) for this
-    # recording sometimes has frames with only one sample associated, and other frames with five samples.
-    # This cannot be rescued. So, since the timestamp is arbitrary anyway, subtract so that the first
-    # time is zero. Users are strongly recommended to use gazeMapper's VOR sync to better align SMI eye
-    # tracker data with the scene video.
-    df['timestamp'] -= df['timestamp'].iloc[0]
-    df = df.set_index('timestamp')
-
-    # return the dataframe
-    return df
+    return df.set_index('timestamp')

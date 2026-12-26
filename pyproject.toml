@@ -35,7 +35,8 @@ dependencies = [
     "pebble",
     "pycolmap>=4",
     "orjson",
-    "av",
+    "av>=14",
+    "idf_exporter>=1.0.0",
     "ETDQualitizer>=1.2.0",
 ]
 

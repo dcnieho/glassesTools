@@ -81,40 +81,6 @@ software before they can be imported using glassesTools. These are:
   - Run the script (ensure you have the right packages installed, see the comment atop the script). An export of the recording will
     be made in a format that can be read by glassesTools and by default stored in the folder `somefolder/export_<recording>`. If you
     wish to use another export folder, set the variable `output_folder` (optional).
-- *SMI ETG*: For SMI ETG recordings, access to BeGaze is required and the following steps should be performed:
-  - Export gaze data: `Export` -> `Legacy: Export Raw Data to File`.
-    - In the `General` tab, make sure you select the following:
-      - `Channel`: enable both eyes
-      - `Points of Regard (POR)`: enable `Gaze position`, `Eye position`, `Gaze vector`
-      - `Binocular`: enable `Gaze position`
-      - `Misc Data`: enable `Frame counter`
-      - disable everything else (it is ok to enable `pupil diameter` and `Pupil diameter [mm]` under `Raw data`, if available)
-    - In the Details tab, set:
-      - `Decimal places` to 4
-      - `Decimal separator` to `point`
-      - `Separator` to `Tab`
-      - enable `Single file output`
-    - This will create a text file with a name like `<experiment name>_<participant name>_<number> Samples.txt`
-      (e.g. `005-[5b82a133-6901-4e46-90bc-2a5e6f6c6ea9]_005_001 Samples.txt`). Move this file/these files to the
-      recordings folder and rename them. If, for instance, the folder contains the files `005-2-recording.avi`,
-      `005-2-recording.idf` and `005-2-recording.wav`, amongst others, for the recording you want to process,
-      rename the exported samples text file to `005-2-recording.txt`.
-  - Export the scene video:
-    - On the Dashboard, double click the scene video of the recording you want to export to open it in the scanpath tool.
-    - Right click on the video and select settings. Make the following settings in the `Cursor` tab:
-      - set `Gaze cursor` to `translucent dot`
-      - set `Line width` to 1
-      - set `Size` to 1
-    - Then export the video, `Export` -> `Export Scan Path Video`. In the options dialogue, make the following settings:
-      - set `Video Size` to the maximum (e.g. `(1280,960)` in my case)
-      - set `Frames per second` to the framerate of the scene camera (24 in my case)
-      - set `Encoder` to `Performance [FFmpeg]`
-      - set `Quality` to `High`
-      - set `Playback speed` to `100%`
-      - disable `Apply watermark`
-      - enable `Export stimulus audio`
-      - finally, click `Save as`, navigate to the folder containing the recording, and name it in the same format as the
-        gaze data export file we created above but replacing `recording` with `export`, e.g. `005-2-export.avi`.
 
 ### `glassesTools.importing`
 |function|inputs|description|
@@ -129,7 +95,7 @@ software before they can be imported using glassesTools. These are:
 |`pupil_invisible()`|<ol><li>[`output_dir`](#common-input-arguments)</li><li>[`source_dir`](#common-input-arguments)</li><li>[`rec_info`](#common-input-arguments): Optional.</li><li>[`copy_scene_video`](#common-input-arguments): Optional, default `True`.</li><li>[`source_dir_as_relative_path`](#common-input-arguments): Optional, default `False`.</li></ol>|Import a Pupil Invisible recording to a subdirectory of `output_dir`. Does nothing if `source_dir` does not contain a Pupil Invisible recording prepared according to the instructions [here](#required-preprocessing-outside-glassestools).|
 |`pupil_neon()`|<ol><li>[`output_dir`](#common-input-arguments)</li><li>[`source_dir`](#common-input-arguments)</li><li>[`rec_info`](#common-input-arguments): Optional.</li><li>[`copy_scene_video`](#common-input-arguments): Optional, default `True`.</li><li>[`source_dir_as_relative_path`](#common-input-arguments): Optional, default `False`.</li></ol>|Import a Pupil Neon recording to a subdirectory of `output_dir`. Does nothing if `source_dir` does not contain a Pupil Neon recording prepared according to the instructions [here](#required-preprocessing-outside-glassestools).|
 |`SeeTrue_STONE()`|<ol><li>[`output_dir`](#common-input-arguments)</li><li>[`source_dir`](#common-input-arguments)</li><li>[`rec_info`](#common-input-arguments): Optional.</li><li>[`copy_scene_video`](#common-input-arguments): Optional, default `True`.</li><li>[`source_dir_as_relative_path`](#common-input-arguments): Optional, default `False`.</li><li>[`cam_cal_file`](#common-input-arguments): Optional. If not provided a default calibration provided by SeeTrue is used.</li></ol>|Import a SeeTrue recording to a subdirectory of `output_dir`. Does nothing if `source_dir` does not contain a SeeTrue recording.|
-|`SMI_ETG()`|<ol><li>[`output_dir`](#common-input-arguments)</li><li>[`source_dir`](#common-input-arguments)</li><li>[`rec_info`](#common-input-arguments): Optional.</li><li>[`copy_scene_video`](#common-input-arguments): Optional, default `True`.</li><li>[`source_dir_as_relative_path`](#common-input-arguments): Optional, default `False`.</li></ol>|Import a SMI ETG recording to a subdirectory of `output_dir`. Does nothing if `source_dir` does not contain a SMI ETG 1 or 2 recording prepared according to the instructions [here](#required-preprocessing-outside-glassestools).|
+|`SMI_ETG()`|<ol><li>[`output_dir`](#common-input-arguments)</li><li>[`source_dir`](#common-input-arguments)</li><li>[`rec_info`](#common-input-arguments): Optional.</li><li>[`copy_scene_video`](#common-input-arguments): Optional, default `True`.</li><li>[`source_dir_as_relative_path`](#common-input-arguments): Optional, default `False`.</li></ol>|Import a SMI ETG recording to a subdirectory of `output_dir`. Does nothing if `source_dir` does not contain a SMI ETG 1 or 2 recording.|
 |`tobii_G2()`|<ol><li>[`output_dir`](#common-input-arguments)</li><li>[`source_dir`](#common-input-arguments)</li><li>[`rec_info`](#common-input-arguments): Optional.</li><li>[`copy_scene_video`](#common-input-arguments): Optional, default `True`.</li><li>[`source_dir_as_relative_path`](#common-input-arguments): Optional, default `False`.</li></ol>|Import a Tobii Pro Glasses 2 recording to a subdirectory of `output_dir`. Does nothing if `source_dir` does not contain a Tobii Pro Glasses 2 recording.|
 |`tobii_G3()`|<ol><li>[`output_dir`](#common-input-arguments)</li><li>[`source_dir`](#common-input-arguments)</li><li>[`rec_info`](#common-input-arguments): Optional.</li><li>[`copy_scene_video`](#common-input-arguments): Optional, default `True`.</li><li>[`source_dir_as_relative_path`](#common-input-arguments): Optional, default `False`.</li></ol>|Import a Tobii Pro Glasses 3 recording to a subdirectory of `output_dir`. Does nothing if `source_dir` does not contain a Tobii Pro Glasses 3 recording.|
 
