@@ -59,7 +59,8 @@ def preprocessData(output_dir: str|pathlib.Path, source_dir: str|pathlib.Path=No
 
     #### prep the data
     print('  Getting camera calibration...')
-    getCameraFromFile(source_dir, output_dir)
+    resolution = getCameraFromFile(source_dir, output_dir)
+    checkSceneVideoResolution(source_dir, rec_info, resolution)
     print('  Prepping gaze data...')
     recording, sync = readGazeData(source_dir, rec_info)
     print('  Prepping scene video...')
@@ -72,8 +73,8 @@ def preprocessData(output_dir: str|pathlib.Path, source_dir: str|pathlib.Path=No
 
 
 def _getFileNames(recInfo: Recording) -> list[str]:
-    # gaze data, scene video, and timestamps of the frames in the scene video
-    return [f'{recInfo.name}-recording{ext}' for ext in ('.idf', '.avi', '.avi.rmf')]
+    # gaze data, scene video, timestamps of the frames in the scene video, and camera calibration
+    return [f'{recInfo.name}-recording{ext}' for ext in ('.idf', '.avi', '.avi.rmf')] + ['codec1.bin']
 
 
 def getRecordingInfo(inputDir: str|pathlib.Path) -> list[Recording]:
@@ -141,7 +142,6 @@ def getCameraFromFile(inputDir: str|pathlib.Path, outputDir: str|pathlib.Path):
     camera['radialDistortion'] = camInfo.getnparray("MiiSimulation",'SceneCamRadialDistortion')
     camera['tangentialDistortion'] = camInfo.getnparray("MiiSimulation",'SceneCamTangentialDistortion')
 
-    camera['position'] = camInfo.getnparray("MiiSimulation",'SceneCamPos')
     camera['eulerAngles'] = np.array([camInfo.getfloat("MiiSimulation",'SceneCamOrX'), camInfo.getfloat("MiiSimulation",'SceneCamOrY'), camInfo.getfloat("MiiSimulation",'SceneCamOrZ')])
 
     # now turn these fields into focal length and principal point
@@ -151,8 +151,14 @@ def getCameraFromFile(inputDir: str|pathlib.Path, outputDir: str|pathlib.Path):
     camera['focalLength'] = np.array([fl, fl])
     # 2. sensor offsets seem to be relative to center of sensor
     camera['principalPoint'] = camera['resolution']/2.+camera['sensorOffsets']
-    # 3. turn euler angles into rotation matrix (180-Rz because poster space has positive X rightward and positive Y downward)
+    # 3. turn euler angles into rotation matrix (180-Rz because for SMI's glasses coordinate system positive X is leftward
+    # and positive Y upward (as seen by the wearer), whereas for the camera they are rightward and downward)
     camera['rotation'] = Rotation.from_euler('XYZ', [camera['eulerAngles'][0], camera['eulerAngles'][1], 180-camera['eulerAngles'][2]], degrees=True).as_matrix()
+    # 4. SMI provides the position of the camera in the glasses coordinate system. We need the translation that, together
+    # with the above rotation, transforms glasses coordinates to camera coordinates: x_cam = rotation @ x_glasses + position
+    camera['position'] = -camera['rotation'] @ camInfo.getnparray("MiiSimulation",'SceneCamPos')
+    # NB: projecting the gaze vectors to the scene video with the above yields SMI's binocular gaze point to within about a
+    # pixel. For that, distortion has to be ignored as SMI's software doesn't take it into account. The camera does have it
 
     # turn into camera matrix and distortion coefficients as used by OpenCV
     camera['cameraMatrix'] = np.identity(3)
@@ -176,11 +182,22 @@ def getCameraFromFile(inputDir: str|pathlib.Path, outputDir: str|pathlib.Path):
     return camera['resolution']
 
 
+def checkSceneVideoResolution(inputDir: pathlib.Path, recInfo: Recording, resolution: np.ndarray):
+    """
+    Check that the camera calibration is for the resolution at which the scene video was recorded
+    """
+    with av.open(inputDir / f'{recInfo.name}-recording.avi', 'r') as inp:
+        stream           = inp.streams.video[0]
+        video_resolution = (stream.width, stream.height)
+    if video_resolution!=tuple(resolution):
+        raise RuntimeError(f'The scene video of recording {recInfo.name} has a resolution of {video_resolution[0]}x{video_resolution[1]}, but the camera calibration is for {resolution[0]}x{resolution[1]}. This is not supported, contact developer')
+
+
 def readGazeData(inputDir: pathlib.Path, recInfo: Recording) -> tuple[dict[str,Any], dict[str,Any]]:
     """
     Read gaze data, and determine where in the scene video each gaze sample is
     """
-    idf_file, _, rmf_file = [inputDir / f for f in _getFileNames(recInfo)]
+    idf_file, rmf_file = [inputDir / f'{recInfo.name}-recording{ext}' for ext in ('.idf', '.avi.rmf')]
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         recording = idf_exporter.read_idf(idf_file)
@@ -188,6 +205,8 @@ def readGazeData(inputDir: pathlib.Path, recInfo: Recording) -> tuple[dict[str,A
     # issue again as warnings that are shown to the user
     for w in caught:
         warnings.warn(f'Recording {recInfo.name}: {w.message}', process_pool.ProcessingWarning)
+    if 'B' not in recording['samples']:
+        raise RuntimeError(f'The gaze data file {idf_file} does not contain the gaze point on the scene video (B POR), cannot be used')
     return recording, sync
 
 
@@ -334,7 +353,7 @@ def formatGazeData(recording: dict[str,Any], sync: dict[str,Any], first_frame: i
         e = eye.lower()
         if 'pupDiam' in samples[eye]:
             df[[f'pup_diam_{e}_px_x',f'pup_diam_{e}_px_y']] = samples[eye]['pupDiam']
-        if 'gaze' in samples[eye]:
-            df[[f'gaze_pos_vid_{e}_x',f'gaze_pos_vid_{e}_y']] = samples[eye]['gaze']
+    # NB: the file also contains a gaze point on the scene video per eye (L POR and R POR). These are not used as they appear
+    # to be uncalibrated: they are often more than 100 pixels from the binocular gaze point and from the per-eye gaze vectors
 
     return df.set_index('timestamp')
