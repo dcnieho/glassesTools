@@ -11,12 +11,11 @@ The output directory will contain:
                        camera coordinate system
 """
 
+import contextlib
 import pathlib
 import cv2
 import pandas as pd
 import numpy as np
-import math
-import configparser
 import datetime
 import warnings
 import wave
@@ -24,7 +23,6 @@ from fractions import Fraction
 from typing import Any
 import av
 import idf_exporter
-from scipy.spatial.transform import Rotation
 
 from ..recording import Recording
 from ..eyetracker import EyeTracker
@@ -59,8 +57,7 @@ def preprocessData(output_dir: str|pathlib.Path, source_dir: str|pathlib.Path=No
 
     #### prep the data
     print('  Getting camera calibration...')
-    resolution = getCameraFromFile(source_dir, output_dir)
-    checkSceneVideoResolution(source_dir, rec_info, resolution)
+    getCameraFromFile(source_dir, output_dir, rec_info)
     print('  Prepping gaze data...')
     recording, sync = readGazeData(source_dir, rec_info)
     print('  Prepping scene video...')
@@ -73,8 +70,10 @@ def preprocessData(output_dir: str|pathlib.Path, source_dir: str|pathlib.Path=No
 
 
 def _getFileNames(recInfo: Recording) -> list[str]:
-    # gaze data, scene video, timestamps of the frames in the scene video, and camera calibration
-    return [f'{recInfo.name}-recording{ext}' for ext in ('.idf', '.avi', '.avi.rmf')] + ['codec1.bin']
+    # gaze data, scene video, and camera calibration
+    # NB: there usually also is a file with timestamps of the frames in the scene video (.avi.rmf, or .avi.timestamp.xml for
+    # older recordings). The oldest recordings do not have it, and can be imported without
+    return [f'{recInfo.name}-recording{ext}' for ext in ('.idf', '.avi')] + ['codec1.bin']
 
 
 def getRecordingInfo(inputDir: str|pathlib.Path) -> list[Recording]:
@@ -86,8 +85,7 @@ def getRecordingInfo(inputDir: str|pathlib.Path) -> list[Recording]:
     # but first see this is a recording folder at all
     if not (inputDir / 'codec1.bin').is_file():
         return None
-    camInfo = readSMICamInfoFile(inputDir)
-    serial = camInfo.get("MiiSimulation",'DeviceSerialNumber')
+    serial = idf_exporter.read_scene_camera(inputDir / 'codec1.bin')['serialNumber']
 
     # get recordings
     recInfos = []
@@ -99,13 +97,17 @@ def getRecordingInfo(inputDir: str|pathlib.Path) -> list[Recording]:
         if not checkRecording(inputDir, recInfo):
             continue
 
-        # get further info from the file with frame timestamps
-        scene = idf_exporter.read_rmf(inputDir / f'{recInfo.name}-recording.avi.rmf')
-        if len(scene['GrabTimestampNanosec'])<2:
+        # get further info from the file with frame timestamps. For older recordings, (some of) this info is only in the gaze data file
+        scene     = idf_exporter.read_timestamps(inputDir / f'{recInfo.name}-recording.avi')
+        has_start = scene is not None and 'Recording Start Date' in scene['header']
+        recording = None if has_start else idf_exporter.read_idf(r)
+        time      = scene['GrabTimestampNanosec']/1e6 if scene is not None else recording['samples']['timestamp']/1e3   # ns or us -> ms
+        if len(time)<2:
             continue    # empty recording
-        recInfo.duration = float(scene['GrabTimestampNanosec'][-1]-scene['GrabTimestampNanosec'][0])/1e6   # in ns, convert to ms
-        if 'Recording Start Date' in scene['header']:
-            recInfo.start_time = timestamps.Timestamp(int(datetime.datetime.strptime(scene['header']['Recording Start Date'], '%Y-%m-%d-%H-%M-%S').timestamp()))
+        recInfo.duration = float(time[-1]-time[0])
+        start = datetime.datetime.strptime(scene['header']['Recording Start Date'], '%Y-%m-%d-%H-%M-%S') if has_start else recording.get('datetime')
+        if start is not None:
+            recInfo.start_time = timestamps.Timestamp(int(start.timestamp()))
         recInfos.append(recInfo)
 
     # should return None if no valid recordings found
@@ -119,92 +121,48 @@ def checkRecording(inputDir: str|pathlib.Path, recInfo: Recording) -> bool:
     return all((pathlib.Path(inputDir) / f).is_file() for f in _getFileNames(recInfo))
 
 
-def readSMICamInfoFile(inputDir: str|pathlib.Path):
-    with open(inputDir / 'codec1.bin', 'r') as file:
-        camInfoStr = file.read().replace('## ', '')
-
-    camInfo = configparser.ConfigParser(converters={'nparray': lambda x: np.fromstring(x,sep='\t')})
-    camInfo.read_string(camInfoStr)
-    return camInfo
-
-
-def getCameraFromFile(inputDir: str|pathlib.Path, outputDir: str|pathlib.Path):
+def getCameraFromFile(inputDir: str|pathlib.Path, outputDir: str|pathlib.Path, recInfo: Recording):
     """
-    Read camera calibration from information file
+    Read camera calibration from information file, and store it for the resolution of the recording's scene video
     """
-    camInfo = readSMICamInfoFile(inputDir)
-
-    camera = {}
-    camera['FOV'] = camInfo.getfloat("MiiSimulation",'SceneCamFOV')
-    camera['resolution'] = np.array([camInfo.getint("MiiSimulation",'SceneCamWidth'), camInfo.getint("MiiSimulation",'SceneCamHeight')])
-    camera['sensorOffsets'] = np.array([camInfo.getfloat("MiiSimulation",'SceneCamSensorOffsetX'), camInfo.getfloat("MiiSimulation",'SceneCamSensorOffsetY')])
-
-    camera['radialDistortion'] = camInfo.getnparray("MiiSimulation",'SceneCamRadialDistortion')
-    camera['tangentialDistortion'] = camInfo.getnparray("MiiSimulation",'SceneCamTangentialDistortion')
-
-    camera['eulerAngles'] = np.array([camInfo.getfloat("MiiSimulation",'SceneCamOrX'), camInfo.getfloat("MiiSimulation",'SceneCamOrY'), camInfo.getfloat("MiiSimulation",'SceneCamOrZ')])
-
-    # now turn these fields into focal length and principal point
-    # 1. FOV is horizontal FOV of camera, given resolution we can compute
-    # focal length. We assume vertical focal length is the same, best we can do
-    fl = camera['resolution'][0]/(2*math.tan(camera['FOV']/2/180*math.pi))
-    camera['focalLength'] = np.array([fl, fl])
-    # 2. sensor offsets seem to be relative to center of sensor
-    camera['principalPoint'] = camera['resolution']/2.+camera['sensorOffsets']
-    # 3. turn euler angles into rotation matrix (180-Rz because for SMI's glasses coordinate system positive X is leftward
-    # and positive Y upward (as seen by the wearer), whereas for the camera they are rightward and downward)
-    camera['rotation'] = Rotation.from_euler('XYZ', [camera['eulerAngles'][0], camera['eulerAngles'][1], 180-camera['eulerAngles'][2]], degrees=True).as_matrix()
-    # 4. SMI provides the position of the camera in the glasses coordinate system. We need the translation that, together
-    # with the above rotation, transforms glasses coordinates to camera coordinates: x_cam = rotation @ x_glasses + position
-    camera['position'] = -camera['rotation'] @ camInfo.getnparray("MiiSimulation",'SceneCamPos')
-    # NB: projecting the gaze vectors to the scene video with the above yields SMI's binocular gaze point to within about a
-    # pixel. For that, distortion has to be ignored as SMI's software doesn't take it into account. The camera does have it
-
-    # turn into camera matrix and distortion coefficients as used by OpenCV
-    camera['cameraMatrix'] = np.identity(3)
-    camera['cameraMatrix'][0,0] = camera['focalLength'][0]
-    camera['cameraMatrix'][1,1] = camera['focalLength'][1]
-    camera['cameraMatrix'][0,2] = camera['principalPoint'][0]
-    camera['cameraMatrix'][1,2] = camera['principalPoint'][1]
-
-    camera['distCoeff'] = np.zeros(5)
-    camera['distCoeff'][:2]  = camera['radialDistortion'][:2]
-    camera['distCoeff'][2:4] = camera['tangentialDistortion']
-    camera['distCoeff'][4]   = camera['radialDistortion'][2]
-
+    with _show_warnings(recInfo):
+        camera = idf_exporter.read_scene_camera(pathlib.Path(inputDir) / 'codec1.bin', getSceneVideoResolution(inputDir, recInfo))
+    # NB: projecting the gaze vectors to the scene video with this calibration yields SMI's binocular gaze point to within about
+    # a pixel. For that, distortion has to be ignored as SMI's software doesn't take it into account. The camera does have it
 
     # store to file
-    fs = cv2.FileStorage(outputDir / naming.scene_camera_calibration_fname, cv2.FILE_STORAGE_WRITE)
+    fs = cv2.FileStorage(pathlib.Path(outputDir) / naming.scene_camera_calibration_fname, cv2.FILE_STORAGE_WRITE)
     for key,value in camera.items():
-        fs.write(name=key,val=value)
+        if key!='serialNumber':
+            fs.write(name=key,val=value)
     fs.release()
 
-    return camera['resolution']
+
+@contextlib.contextmanager
+def _show_warnings(recInfo: Recording):
+    # issue warnings from idf_exporter again as warnings that are shown to the user
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        yield
+    for w in caught:
+        warnings.warn(f'Recording {recInfo.name}: {w.message}', process_pool.ProcessingWarning)
 
 
-def checkSceneVideoResolution(inputDir: pathlib.Path, recInfo: Recording, resolution: np.ndarray):
-    """
-    Check that the camera calibration is for the resolution at which the scene video was recorded
-    """
-    with av.open(inputDir / f'{recInfo.name}-recording.avi', 'r') as inp:
-        stream           = inp.streams.video[0]
-        video_resolution = (stream.width, stream.height)
-    if video_resolution!=tuple(resolution):
-        raise RuntimeError(f'The scene video of recording {recInfo.name} has a resolution of {video_resolution[0]}x{video_resolution[1]}, but the camera calibration is for {resolution[0]}x{resolution[1]}. This is not supported, contact developer')
+def getSceneVideoResolution(inputDir: str|pathlib.Path, recInfo: Recording) -> np.ndarray:
+    with av.open(pathlib.Path(inputDir) / f'{recInfo.name}-recording.avi', 'r') as inp:
+        codec = inp.streams.video[0].codec_context
+        return np.array([codec.width, codec.height])
 
 
 def readGazeData(inputDir: pathlib.Path, recInfo: Recording) -> tuple[dict[str,Any], dict[str,Any]]:
     """
     Read gaze data, and determine where in the scene video each gaze sample is
     """
-    idf_file, rmf_file = [inputDir / f'{recInfo.name}-recording{ext}' for ext in ('.idf', '.avi.rmf')]
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
+    idf_file, video_file = [inputDir / f'{recInfo.name}-recording{ext}' for ext in ('.idf', '.avi')]
+    with _show_warnings(recInfo):
         recording = idf_exporter.read_idf(idf_file)
-        sync      = idf_exporter.sync_to_video(recording, idf_exporter.read_rmf(rmf_file))
-    # issue again as warnings that are shown to the user
-    for w in caught:
-        warnings.warn(f'Recording {recInfo.name}: {w.message}', process_pool.ProcessingWarning)
+        # NB: if there is no file with timestamps for the video, this uses the frame numbers in the gaze data, and warns
+        sync      = idf_exporter.sync_gaze_to_video(recording, idf_exporter.read_timestamps(video_file))
     if 'B' not in recording['samples']:
         raise RuntimeError(f'The gaze data file {idf_file} does not contain the gaze point on the scene video (B POR), cannot be used')
     return recording, sync
@@ -234,7 +192,8 @@ def copySceneVideo(inputDir: pathlib.Path, outputDir: pathlib.Path, recInfo: Rec
         out_stream = out.add_stream_from_template(in_stream)
         if audio is not None:
             sound, sample_rate = audio
-            audio_stream = out.add_stream('aac', rate=sample_rate, layout='mono')
+            # NB: with its default coder, ffmpeg's aac encoder can hang forever on sound that is partly complete silence (all 0)
+            audio_stream = out.add_stream('aac', rate=sample_rate, layout='mono', options={'aac_coder':'fast'})
             audio_pos    = 0
 
         for packet in inp.demux(in_stream):
@@ -263,10 +222,11 @@ def copySceneVideo(inputDir: pathlib.Path, outputDir: pathlib.Path, recInfo: Rec
     if len(frameTimestamps)!=len(pts) or not np.allclose(frameTimestamps['timestamp'], pts, rtol=0, atol=.01):
         raise RuntimeError(f'Timestamps of the frames in the scene video changed when copying {inFile} to {outFile}, contact developer')
 
-    # check that frames in the video are those for which we have timestamps
+    # check that frames in the video are those for which we have timestamps. Can't check if there is no file with timestamps
+    # (firstKeyFrame is None), as the number of frames is then only known up to the last gaze sample
     first_frame = round(pts[0]/1000*sync['frameRate'])
     n_frame     = first_frame+len(pts)
-    if n_frame!=len(sync['frameClock']):
+    if sync['firstKeyFrame'] is not None and n_frame!=len(sync['frameClock']):
         warnings.warn(f"Recording {recInfo.name}: the scene video has {n_frame} frames, but there are timestamps for {len(sync['frameClock'])} frames. Synchronization between gaze and scene video may be incorrect.", process_pool.ProcessingWarning)
     return first_frame, frameTimestamps
 
@@ -288,8 +248,11 @@ def getAudio(inputDir: pathlib.Path, recInfo: Recording, sync: dict[str,Any]) ->
     Returns None if there is no sound, else the sound and its sample rate
     """
     wavFile = inputDir / f'{recInfo.name}-recording.wav'
-    rmfFile = inputDir / f'{recInfo.name}-recording.wav.rmf'
-    if not wavFile.is_file() or not rmfFile.is_file():
+    if not wavFile.is_file():
+        return None
+    chunks  = idf_exporter.read_timestamps(wavFile)
+    if chunks is None:
+        warnings.warn(f'Recording {recInfo.name}: there is no file with timestamps for the sound, so it is not known when it started. The scene video will have no sound.', process_pool.ProcessingWarning)
         return None
     with wave.open(str(wavFile), 'rb') as f:
         sample_rate = f.getframerate()
@@ -297,7 +260,6 @@ def getAudio(inputDir: pathlib.Path, recInfo: Recording, sync: dict[str,Any]) ->
         if f.getsampwidth()!=2 or f.getnframes()==0:
             return None
         sound = np.frombuffer(f.readframes(f.getnframes()), '<i2').reshape(-1,n_channel).mean(axis=1)
-    chunks = idf_exporter.read_rmf(rmfFile)
     if len(chunks['GrabTimestampNanosec'])==0:
         return None
 
@@ -327,10 +289,11 @@ def formatGazeData(recording: dict[str,Any], sync: dict[str,Any], first_frame: i
 
     # NB: SMI's software links gaze samples to scene video frames based on when frames arrived at the computer, which is
     # irregular. This is why there are sometimes one, and sometimes five samples for a frame in exports from BeGaze.
-    # idf_exporter's sync_to_video() has removed this jitter. The timestamps used here are such that samples have the
+    # idf_exporter's sync_gaze_to_video() has removed this jitter. The timestamps used here are such that samples have the
     # frame with the nearest timestamp as their frame. What remains is a possible constant offset due to SMI's assumption
     # about the delay of the scene camera. If that matters, use gazeMapper's VOR sync.
-    frame_idx = np.where(sync['frame']>=0, sync['frame']-first_frame, -1)
+    # NB: not using sync['frame'], as that is limited to the frames for which there are timestamps
+    frame_idx = np.floor(sync['framePos']+.5).astype(int)-first_frame
     frame_idx[(frame_idx<0) | (frame_idx>=n_frame)] = -1    # not in the video
     df = pd.DataFrame({'timestamp': sync['framePos']/sync['frameRate']*1000,   # s -> ms
                        'frame_idx': frame_idx})
